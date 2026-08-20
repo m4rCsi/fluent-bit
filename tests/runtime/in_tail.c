@@ -31,6 +31,10 @@ Approach for this tests is basing on filter_kubernetes tests
 #include <sys/types.h>
 #include <fcntl.h>
 #include <string.h>
+#include <fluent-bit/flb_input.h>
+#include <cmetrics/cmetrics.h>
+#include <cmetrics/cmt_counter.h>
+#include <cmetrics/cmt_encode_prometheus.h>
 #include "flb_tests_runtime.h"
 
 #define NEW_LINE "\n"
@@ -2021,6 +2025,198 @@ void flb_test_db_compare_filename()
 }
 #endif /* FLB_HAVE_SQLDB */
 
+/*
+ * Abandoned bytes accounting.
+ *
+ * A file is promoted to event mode, then rotated while ingestion is throttled
+ * by a tiny mem_buf_limit. The writer keeps appending to the rotated inode,
+ * so by the time the purge collector expires rotate_wait there is a large
+ * unread remainder. flb_tail_file_purge() must account it on
+ * files_abandoned_total / files_abandoned_bytes_total.
+ *
+ * Note the ordering: in_tail_pause() pauses the fs_event backend, so the
+ * rename has to happen while ingestion is still flowing, otherwise the
+ * IN_MOVE_SELF event is not processed and the file never reaches the
+ * files_rotated list. The purge collector itself is NOT paused, which is what
+ * makes this reproducible.
+ */
+#ifndef _WIN32
+#define ABANDONED_BURST      (4 * 1024 * 1024)
+
+static struct cmt_counter *find_input_counter(flb_ctx_t *flb,
+                                              const char *metric_name,
+                                              struct flb_input_instance **out_ins)
+{
+    struct mk_list *head;
+    struct cfl_list *inner_head;
+    struct flb_input_instance *i_ins;
+    struct cmt_counter *counter;
+
+    mk_list_foreach(head, &flb->config->inputs) {
+        i_ins = mk_list_entry(head, struct flb_input_instance, _head);
+        if (i_ins->cmt == NULL) {
+            continue;
+        }
+        cfl_list_foreach(inner_head, &i_ins->cmt->counters) {
+            counter = cfl_list_entry(inner_head, struct cmt_counter, _head);
+            if (strcmp(metric_name, counter->opts.name) == 0) {
+                *out_ins = i_ins;
+                return counter;
+            }
+        }
+    }
+
+    return NULL;
+}
+
+/* Returns -1 when the counter exists but was never touched for this instance */
+static double get_input_counter_val(flb_ctx_t *flb, const char *metric_name)
+{
+    int ret;
+    double val = 0;
+    char *label;
+    struct flb_input_instance *i_ins = NULL;
+    struct cmt_counter *counter;
+
+    counter = find_input_counter(flb, metric_name, &i_ins);
+    if (!TEST_CHECK(counter != NULL)) {
+        TEST_MSG("metric %s is not registered", metric_name);
+        return -1;
+    }
+
+    label = (char *) flb_input_name(i_ins);
+    ret = cmt_counter_get_val(counter, 1, (char *[]) {label}, &val);
+    if (ret != 0) {
+        return -1;
+    }
+
+    return val;
+}
+
+void flb_test_in_tail_abandoned_bytes(void)
+{
+    int ret;
+    int i;
+    ssize_t w_byte;
+    double files_abandoned;
+    double bytes_abandoned;
+    char *file = "abandoned.log";
+    char *rotated = "abandoned.log.1";
+    char *line = "{\"key\":\"0123456789012345678901234567890123456789\"}" NEW_LINE;
+    size_t line_len;
+    cfl_sds_t prom;
+    struct flb_input_instance *tail_ins;
+    struct flb_lib_out_cb cb_data;
+    struct test_tail_ctx *ctx;
+    int unused;
+
+    line_len = strlen(line);
+    unlink(file);
+    unlink(rotated);
+    clear_output_num();
+
+    cb_data.cb = cb_count_msgpack;
+    cb_data.data = &unused;
+
+    /* The file is created empty so tail reaches EOF and promotes it */
+    ctx = test_tail_ctx_create(&cb_data, &file, 1, FLB_TRUE);
+    if (!TEST_CHECK(ctx != NULL)) {
+        TEST_MSG("test_ctx_create failed");
+        exit(EXIT_FAILURE);
+    }
+
+    ret = flb_input_set(ctx->flb, ctx->i_ffd,
+                        "path", file,
+                        "read_from_head", "true",
+                        "refresh_interval", "1",
+                        "rotate_wait", "1",
+                        /*
+                         * Throttle ingestion hard: the input pauses after the
+                         * first few reads, so the backlog written below cannot
+                         * be drained before rotate_wait expires.
+                         */
+                        "mem_buf_limit", "2k",
+                        "buffer_chunk_size", "2k",
+                        "buffer_max_size", "2k",
+                        NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_output_set(ctx->flb, ctx->o_ffd, "match", "*", NULL);
+    TEST_CHECK(ret == 0);
+
+    ret = flb_start(ctx->flb);
+    TEST_CHECK(ret == 0);
+
+    /* Let tail discover the file, reach EOF and promote it to event mode */
+    flb_time_msleep(1500);
+
+    /* One line while ingestion is still flowing, to confirm the pipeline works */
+    w_byte = write(ctx->fds[0], line, line_len);
+    TEST_CHECK(w_byte > 0);
+    flb_time_msleep(500);
+
+    /*
+     * Rotate while the fs_event backend is still active, so IN_MOVE_SELF is
+     * processed and the file lands on the files_rotated list.
+     */
+    ret = rename(file, rotated);
+    if (!TEST_CHECK(ret == 0)) {
+        TEST_MSG("rename failed. errno=%d", errno);
+        test_tail_ctx_destroy(ctx);
+        exit(EXIT_FAILURE);
+    }
+    flb_time_msleep(300);
+
+    /* Append a backlog that tail has no chance of draining within rotate_wait */
+    for (i = 0; i < ABANDONED_BURST / (int) line_len; i++) {
+        w_byte = write(ctx->fds[0], line, line_len);
+        if (w_byte <= 0) {
+            break;
+        }
+    }
+    TEST_CHECK(i > 0);
+
+    /* rotate_wait grace plus one purge collector tick, plus slack */
+    sleep(4);
+
+    files_abandoned = get_input_counter_val(ctx->flb,
+                                            "files_abandoned_total");
+    bytes_abandoned = get_input_counter_val(ctx->flb,
+                                            "files_abandoned_bytes_total");
+
+    if (!TEST_CHECK(files_abandoned >= 1)) {
+        TEST_MSG("files_abandoned_total=%f, expected >= 1", files_abandoned);
+    }
+    if (!TEST_CHECK(bytes_abandoned > 0)) {
+        TEST_MSG("files_abandoned_bytes_total=%f, expected > 0", bytes_abandoned);
+    }
+
+    /*
+     * The counters must be reachable through the Prometheus exposition, which
+     * is what /api/v2/metrics/prometheus renders. The v1 endpoint carries a
+     * fixed metric set and will not expose these.
+     */
+    tail_ins = NULL;
+    find_input_counter(ctx->flb, "files_abandoned_total", &tail_ins);
+    prom = NULL;
+    if (TEST_CHECK(tail_ins != NULL)) {
+        prom = cmt_encode_prometheus_create(tail_ins->cmt, CMT_FALSE);
+    }
+    if (TEST_CHECK(prom != NULL)) {
+        if (!TEST_CHECK(strstr(prom, "fluentbit_input_files_abandoned_total") != NULL)) {
+            TEST_MSG("files_abandoned_total missing from prometheus output");
+        }
+        if (!TEST_CHECK(strstr(prom, "fluentbit_input_files_abandoned_bytes_total") != NULL)) {
+            TEST_MSG("files_abandoned_bytes_total missing from prometheus output");
+        }
+        cmt_encode_prometheus_destroy(prom);
+    }
+
+    test_tail_ctx_destroy(ctx);
+    unlink(rotated);
+}
+#endif /* _WIN32 */
+
 /* Test list */
 TEST_LIST = {
     {"issue_3943", flb_test_in_tail_issue_3943},
@@ -2058,6 +2254,9 @@ TEST_LIST = {
 #endif
 
     {"ignore_active_older_files",                     flb_test_in_tail_ignore_active_older_files},
+#ifndef _WIN32
+    {"abandoned_bytes",                               flb_test_in_tail_abandoned_bytes},
+#endif
 
     {NULL, NULL}
 };

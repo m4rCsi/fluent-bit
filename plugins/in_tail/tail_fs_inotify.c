@@ -238,6 +238,8 @@ static int tail_fs_event(struct flb_input_instance *ins,
                 flb_tail_db_file_delete(file, ctx);
             }
 #endif
+            flb_tail_file_abandoned(file, st.st_size - file->offset);
+
             /* Remove file from the monitored list */
             flb_tail_file_remove(file);
             return 0;

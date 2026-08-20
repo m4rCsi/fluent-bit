@@ -1910,6 +1910,40 @@ int flb_tail_file_rotated(struct flb_tail_file *file)
     return 0;
 }
 
+/*
+ * Account the raw bytes that will never be read because the file is about to
+ * be dropped from the monitored list.
+ *
+ * 'remaining' must be derived from a fresh fstat(2) on file->fd minus
+ * file->offset: file->pending_bytes is only refreshed by the collectors and
+ * the fs_event handlers, so it goes stale exactly in the cases we want to
+ * measure (input paused, or a static file still working through its backlog).
+ * fstat(2) on an unlinked-but-open descriptor is valid and reports the real
+ * size, so it is safe on rotated and deleted files alike.
+ */
+void flb_tail_file_abandoned(struct flb_tail_file *file, int64_t remaining)
+{
+#ifdef FLB_HAVE_METRICS
+    uint64_t ts;
+    char *name;
+    struct flb_tail_config *ctx = file->config;
+
+    if (remaining <= 0) {
+        return;
+    }
+
+    name = (char *) flb_input_name(ctx->ins);
+    ts = cfl_time_now();
+
+    cmt_counter_inc(ctx->cmt_files_abandoned, ts, 1, (char *[]) {name});
+    cmt_counter_add(ctx->cmt_files_abandoned_bytes, ts, (double) remaining,
+                    1, (char *[]) {name});
+#else
+    (void) file;
+    (void) remaining;
+#endif
+}
+
 static int check_purge_deleted_file(struct flb_tail_config *ctx,
                                     struct flb_tail_file *file, time_t ts)
 {
@@ -1933,6 +1967,8 @@ static int check_purge_deleted_file(struct flb_tail_config *ctx,
             flb_tail_db_file_delete(file, file->config);
         }
 #endif
+        flb_tail_file_abandoned(file, st.st_size - file->offset);
+
         /* Remove file from the monitored list */
         flb_tail_file_remove(file);
         return FLB_TRUE;
@@ -1982,11 +2018,14 @@ int flb_tail_file_purge(struct flb_input_instance *ins,
                                  "ingestion is paused, consider increasing "
                                  "rotate_wait");
                 }
+                flb_tail_file_abandoned(file, st.st_size - file->offset);
             }
             else {
                 flb_plg_debug(ctx->ins,
                               "inode=%"PRIu64" purge rotated file %s (offset=%"PRId64")",
                               file->inode, file->name, file->offset);
+                /* no fresh size available, fall back to the last known value */
+                flb_tail_file_abandoned(file, file->pending_bytes);
             }
 
             flb_tail_file_remove(file);
